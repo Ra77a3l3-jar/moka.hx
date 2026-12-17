@@ -4,6 +4,7 @@
 (require "helix/editor.scm")
 (require "helix/static.scm")
 (require "helix/commands.scm")
+(require "helix/ext.scm")
 (require "glyph/glyph.scm")
 (require-builtin helix/core/text as text.)
 
@@ -43,6 +44,11 @@
 
 (define *moka-git-branch* "")
 (define *moka-git-status-map* (hash))
+(define *moka-git-root* #f)
+(define *moka-git-refresh-requested?* #f)
+(define *moka-git-refresh-scheduled?* #f)
+(define *moka-git-refresh-running?* #f)
+(define *moka-git-refresh-delay-ms* 50)
 
 (define *moka-default-colors*
   (hash 'mode-fallback-bg "#585b70"
@@ -303,17 +309,53 @@
           (moka-parse-status-lines lines))
         (hash))))
 
-;; shells out to git, so only on save/open/focus, not every keystroke
-(define (moka-refresh-git!)
-  (define root (with-handler (lambda (_) #f) (helix-find-workspace)))
+(define (moka-workspace-root)
+  (with-handler (lambda (_) #f) (helix-find-workspace)))
+
+(define (moka-git-snapshot root)
   (if (and root (moka-git-repo? root))
-      (begin
-        (set! *moka-git-branch* (moka-read-branch root))
-        (set! *moka-git-status-map* (moka-scan-git-status root)))
-      (begin
-        (set! *moka-git-branch* "")
-        (set! *moka-git-status-map* (hash))))
-  (redraw))
+      (cons (moka-read-branch root) (moka-scan-git-status root))
+      (cons "" (hash))))
+
+(define (moka-schedule-git-refresh!)
+  (unless *moka-git-refresh-scheduled?*
+    (set! *moka-git-refresh-scheduled?* #t)
+    (enqueue-thread-local-callback-with-delay
+     *moka-git-refresh-delay-ms*
+     moka-start-git-refresh!)))
+
+(define (moka-start-git-refresh!)
+  (set! *moka-git-refresh-scheduled?* #f)
+  (when (and *moka-git-refresh-requested?* (not *moka-git-refresh-running?*))
+    (set! *moka-git-refresh-requested?* #f)
+    (set! *moka-git-refresh-running?* #t)
+    (let ([root (moka-workspace-root)])
+      (set! *moka-git-root* root)
+      (spawn-native-thread
+       (lambda ()
+         (define snapshot
+           (with-handler (lambda (_) (cons "" (hash)))
+                         (moka-git-snapshot root)))
+         (hx.with-context
+          (lambda ()
+            (set! *moka-git-refresh-running?* #f)
+            (set! *moka-git-branch* (car snapshot))
+            (set! *moka-git-status-map* (cdr snapshot))
+            (when *moka-enabled?*
+              (with-handler (lambda (_) #f) (redraw)))
+            (when *moka-git-refresh-requested?*
+              (moka-schedule-git-refresh!)))))))))
+
+;; Shells out to git, so run it off the main thread. Bursts of triggers
+;; (for example document-opened for every restored buffer) coalesce into one
+;; debounced refresh.
+(define (moka-refresh-git!)
+  (set! *moka-git-refresh-requested?* #t)
+  (moka-schedule-git-refresh!))
+
+(define (moka-refresh-git-on-open!)
+  (unless (equal? (moka-workspace-root) *moka-git-root*)
+    (moka-refresh-git!)))
 
 (define (moka-relpath path)
   (define prefix (string-append (helix-find-workspace) (path-separator)))
@@ -596,7 +638,7 @@
 (define (moka-register-hooks!)
   (unless *moka-hooks-registered?*
     (register-hook 'document-saved (lambda (doc-id) (moka-refresh-git!)))
-    (register-hook 'document-opened (lambda (doc-id) (moka-refresh-git!)))
+    (register-hook 'document-opened (lambda (doc-id) (moka-refresh-git-on-open!)))
     (register-hook 'terminal-focus-gained (lambda () (moka-refresh-git!)))
     (set! *moka-hooks-registered?* #t)))
 
